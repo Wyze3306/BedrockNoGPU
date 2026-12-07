@@ -1,0 +1,9 @@
+Vérification de la pile GDK sur CPU
+BedrockOnLinux 3.0.0, moteur wow64-archs-native30, vkd3d-proton 3.0.1
+	apiVersion         = 1.4.305
+	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName         = llvmpipe (LLVM 19.1.7, 256 bits)
+	driverInfo         = Mesa 25.0.7-2+deb13u1 (LLVM 19.1.7)
+D3D12 feature level: b000
+D3D12 960x540 RGBA=0,255,0,255
+Le programme de test a comparé le pixel relu à RGBA(0,255,0,255) et renvoyé 0.

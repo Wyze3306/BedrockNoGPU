@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+state=$(realpath -m -- "${BEDROCK_GDK_STATE_DIR:-$project/.gdk}")
+tools=${BEDROCK_GDK_TOOLS_ROOT:-/}
+mesa=${BEDROCK_GDK_MESA_ROOT:-/}
+[[ ! -d $state/install/sys || $tools != / ]] || tools=$state/install/sys
+[[ ! -d $state/sys/usr/share/vulkan/icd.d || $mesa != / ]] || mesa=$state/sys
+app=$state/squashfs-root
+python=$app/usr/python/bin/python3.12
+cli=$app/usr/bin/bedrock-on-linux
+session=$state/session
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+bootstrap() {
+    [[ -x $python ]] && return 0
+    [[ $(uname -m) == x86_64 ]] || fail 'Ce paquet BedrockOnLinux cible x86-64.'
+    local url=https://github.com/Wyze3306/BedrockOnLinux/releases/download/v3.0.0/BedrockOnLinux-3.0.0-x86_64.AppImage
+    local sha=92bb5dcce50b242d48c4c044a894f5fcf47a73ecf62e6bcd0f3aa2fb27b3d35a
+    mkdir -p -- "$state"
+    exec 9>"$state/bootstrap.lock"
+    flock 9
+    [[ -x $python ]] && return 0
+    local stage
+    stage=$(mktemp -d -- "$state/.download.XXXXXX")
+    (
+        trap 'rm -rf -- "$stage"' EXIT
+        cd -- "$stage"
+        curl --fail --location --retry 2 --max-time 300 --output launcher.AppImage "$url"
+        printf '%s  %s\n' "$sha" launcher.AppImage | sha256sum -c
+        chmod u+x launcher.AppImage
+        ./launcher.AppImage --appimage-extract >/dev/null
+        mv -T -- squashfs-root "$app"
+    )
+}
+
+setup_environment() {
+    [[ -x $python ]] || fail 'Installer BedrockOnLinux avec ./bedrock-gdk bootstrap.'
+    mkdir -p -- "$session" "$state/data" "$state/config" "$state/cache"
+    export XDG_DATA_HOME=$state/data XDG_CONFIG_HOME=$state/config XDG_CACHE_HOME=$state/cache
+    export BOL_HOME=$state/data/bedrock-on-linux BOL_INPUT=x11
+    export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=${BEDROCK_GDK_THREADS:-3}
+    export MESA_SHADER_CACHE_DIR=$state/cache MESA_SHADER_CACHE_MAX_SIZE=1G
+    export SSL_CERT_FILE=${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}
+    export REQUESTS_CA_BUNDLE=${REQUESTS_CA_BUNDLE:-$SSL_CERT_FILE}
+    unset PYTHONHOME PYTHONPATH VK_ICD_FILENAMES
+
+    local icd=$mesa/usr/share/vulkan/icd.d/lvp_icd.json
+    [[ -r $icd ]] || icd=$mesa/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+    [[ -r $icd ]] || fail 'Installer mesa-vulkan-drivers pour obtenir le pilote Vulkan CPU.'
+    export VK_DRIVER_FILES=$icd
+    if [[ $mesa != / ]]; then
+        export LD_LIBRARY_PATH=$mesa/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+    fi
+    if [[ -s $session/display ]]; then
+        export DISPLAY XAUTHORITY=$session/xauth
+        DISPLAY=":$(cat "$session/display")"
+        # This display is deliberately virtual and the Vulkan loader can only see lavapipe.
+        export BOL_ALLOW_UNSAFE_GPU=1
+    fi
+    if [[ -s $session/runtime-dir ]]; then
+        export XDG_RUNTIME_DIR
+        XDG_RUNTIME_DIR=$(cat "$session/runtime-dir")
+    fi
+}
+
+screen() {
+    mkdir -p -- "$session"
+    local display=${BEDROCK_GDK_DISPLAY:-74} size=${BEDROCK_GDK_SIZE:-960x540}
+    [[ $display =~ ^[0-9]{1,4}$ && $size =~ ^[1-9][0-9]{2,3}x[1-9][0-9]{2,3}$ ]] \
+        || fail 'Indiquer un numéro X11 et une taille du type 960x540.'
+    exec 9>"$session/screen.lock"
+    flock -n 9 || fail 'Un affichage GDK tourne déjà.'
+    local runtime xvfb_pid=
+    runtime=$(mktemp -d /tmp/bedrock-gdk.XXXXXX)
+    cleanup() {
+        [[ -z $xvfb_pid ]] || kill "$xvfb_pid" 2>/dev/null || true
+        wait 2>/dev/null || true
+        rm -f -- "$session/display" "$session/runtime-dir"
+        rm -rf -- "$runtime"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    printf '%s\n' "$runtime" >"$session/runtime-dir"
+    touch -- "$session/xauth"
+    xauth -f "$session/xauth" add ":$display" MIT-MAGIC-COOKIE-1 "$(openssl rand -hex 16)"
+    export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+    "$tools/usr/bin/Xvfb" ":$display" -screen 0 "${size}x24" +extension GLX \
+        -nolisten tcp -noreset -auth "$session/xauth" 9>&- >"$session/xvfb.log" 2>&1 &
+    xvfb_pid=$!
+    for ((attempt=0; attempt<50; attempt++)); do
+        kill -0 "$xvfb_pid" 2>/dev/null || fail "Xvfb a quitté. Voir $session/xvfb.log."
+        if DISPLAY=":$display" XAUTHORITY="$session/xauth" xdpyinfo >/dev/null 2>&1; then
+            printf '%s\n' "$display" >"$session/display"
+            printf 'Affichage GDK :%s en %s\n' "$display" "$size"
+            wait "$xvfb_pid"
+            exit
+        fi
+        sleep 0.1
+    done
+    fail "Xvfb ne répond pas. Voir $session/xvfb.log."
+}
+
+case ${1:-help} in
+    bootstrap) bootstrap ;;
+    screen) screen ;;
+    viewer|input|capture|record)
+        export BEDROCK_STATE_DIR=$state BEDROCK_TOOLS_ROOT=$tools
+        exec "$project/bedrock" "$@"
+        ;;
+    renderer)
+        setup_environment
+        exec "$mesa/usr/bin/vulkaninfo" --summary
+        ;;
+    engine)
+        setup_environment
+        export PYTHONPATH=$app/usr/bin
+        exec "$python" -c 'from bol.prefix import ensure_umu; from bol.winegdk import ensure_winegdk; ensure_winegdk(); ensure_umu()'
+        ;;
+    tune)
+        case ${2:-vulkan} in
+            vulkan) renderer=auto ;;
+            opengl) renderer=opengl ;;
+            *) fail 'Choisir vulkan ou opengl.' ;;
+        esac
+        setup_environment
+        export PYTHONPATH=$app/usr/bin
+        exec "$python" - "$renderer" <<'PY'
+import sys
+
+from bol.util import load_settings, save_settings
+
+settings = load_settings()
+settings["renderer"] = sys.argv[1]
+settings["ray_tracing"] = False
+save_settings(settings)
+PY
+        ;;
+    store-login|login)
+        setup_environment
+        [[ -s $session/display ]] || fail 'Démarrer ./bedrock-gdk screen avant la connexion.'
+        exec dbus-run-session -- "$python" "$cli" "$@"
+        ;;
+    setup|play|versions|doctor|instances)
+        setup_environment
+        exec "$python" "$cli" "$@"
+        ;;
+    help|-h|--help)
+        printf '%s\n' 'Usage ./bedrock-gdk {bootstrap|screen|engine|renderer|tune [vulkan|opengl]|store-login|login|setup|play|versions|viewer|input|capture|record|doctor|instances}'
+        ;;
+    *) fail 'Commande inconnue. Voir ./bedrock-gdk help.' ;;
+esac

@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+state=$(realpath -m -- "${BEDROCK_STATE_DIR:-$project/.runtime}")
+install=$state/install
+sys=${BEDROCK_TOOLS_ROOT:-$install/sys}
+arm=$install/arm
+launcher=$install/launcher/usr/bin/mcpelauncher-client
+control=$state/session
+width=${BEDROCK_WIDTH:-960}
+height=${BEDROCK_HEIGHT:-540}
+web_port=${BEDROCK_WEB_PORT:-3000}
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+use_display() {
+    [[ -s $control/display ]] || fail 'Démarrer le client avec ./bedrock run.'
+    export DISPLAY
+    DISPLAY=":$(cat "$control/display")"
+    export XAUTHORITY=$control/xauth
+}
+
+native() {
+    export LD_LIBRARY_PATH="$sys/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    exec "$@"
+}
+
+software() {
+    export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+    export LP_NUM_THREADS=${BEDROCK_RENDER_THREADS:-2}
+}
+
+guest() {
+    software
+    export LIBGL_DRIVERS_PATH=$arm/usr/lib/aarch64-linux-gnu/dri
+    export __EGL_VENDOR_LIBRARY_FILENAMES=$arm/usr/share/glvnd/egl_vendor.d/50_mesa.json
+    exec "$sys/usr/bin/qemu-aarch64" -L "$arm" \
+        -E "LD_LIBRARY_PATH=$arm/usr/lib/aarch64-linux-gnu:$install/launcher/usr/lib" "$@"
+}
+
+run() {
+    [[ -x $launcher && -r $install/game/lib/arm64-v8a/libminecraftpe.so && -s $install/qemu-fcntl.so ]] \
+        || fail 'Installer le client avec ./bedrock setup.'
+    [[ $width =~ ^[1-9][0-9]{2,3}$ && $height =~ ^[1-9][0-9]{2,3}$ ]] \
+        || fail 'Donner une largeur et une hauteur entre 100 et 9999 pixels.'
+    umask 077
+    mkdir -p -- "$control" "$state/profile" "$state/cache"
+    exec 9>"$state/run.lock"
+    flock -n 9 || fail 'Une session tourne déjà dans ce répertoire.'
+
+    xvfb_pid= game_pid= focus_pid=
+    local display_number
+    cleanup() {
+        [[ -z $focus_pid ]] || kill "$focus_pid" 2>/dev/null || true
+        [[ -z $game_pid ]] || kill "$game_pid" 2>/dev/null || true
+        [[ -z $xvfb_pid ]] || kill "$xvfb_pid" 2>/dev/null || true
+        wait 2>/dev/null || true
+        rm -f -- "$control/display"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    printf '%s\n' "${BEDROCK_DISPLAY:-72}" >"$control/display"
+    display_number=$(cat "$control/display")
+    [[ $display_number =~ ^[0-9]{1,4}$ ]] || fail 'BEDROCK_DISPLAY doit être un numéro X11.'
+    use_display
+    touch -- "$XAUTHORITY"
+    xauth -f "$XAUTHORITY" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$(openssl rand -hex 16)"
+
+    software
+    native "$sys/usr/bin/Xvfb" "$DISPLAY" -screen 0 "${width}x${height}x24" \
+        +extension GLX -noreset -nolisten tcp -auth "$XAUTHORITY" \
+        9>&- >"$control/xvfb.log" 2>&1 &
+    xvfb_pid=$!
+    for ((attempt=0; attempt<50; attempt++)); do
+        kill -0 "$xvfb_pid" 2>/dev/null || fail "Xvfb a quitté. Voir $control/xvfb.log."
+        xdpyinfo >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+    xdpyinfo >/dev/null 2>&1 || fail "Xvfb ne répond pas. Voir $control/xvfb.log."
+
+    export XDG_RUNTIME_DIR=$control SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy EGL_PLATFORM=x11
+    printf 'Client Bedrock sur %s. Journal dans %s\n' "$DISPLAY" "$control/game.log"
+    guest -E "LD_PRELOAD=$install/qemu-fcntl.so" "$launcher" \
+        --game-dir "$install/game" --data-dir "$state/profile" \
+        --cache-dir "$state/cache" --width "$width" --height "$height" \
+        --free-only --force-opengles --disable-fmod \
+        9>&- >"$control/game.log" 2>&1 &
+    game_pid=$!
+    native timeout 30s "$sys/usr/bin/xdotool" \
+        search --sync --onlyvisible --name '^Minecraft$' windowfocus \
+        9>&- >"$control/focus.log" 2>&1 &
+    focus_pid=$!
+    wait "$game_pid" || fail "Le client a quitté. Voir $control/game.log."
+}
+
+viewer() {
+    use_display
+    xdpyinfo >/dev/null 2>&1 || fail 'L’affichage X11 ne répond pas.'
+    local vnc_port=${BEDROCK_VNC_PORT:-5972} bind=${BEDROCK_WEB_BIND:-127.0.0.1}
+    vnc_pid= proxy_pid=
+    exec 8>"$state/viewer.lock"
+    flock -n 8 || fail 'Un visualiseur tourne déjà dans ce répertoire.'
+    cleanup_viewer() {
+        [[ -z $proxy_pid ]] || kill "$proxy_pid" 2>/dev/null || true
+        [[ -z $vnc_pid ]] || kill "$vnc_pid" 2>/dev/null || true
+        wait 2>/dev/null || true
+    }
+    trap cleanup_viewer EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    native "$sys/usr/bin/x11vnc" -display "$DISPLAY" -auth "$XAUTHORITY" \
+        -localhost -no6 -rfbport "$vnc_port" -forever -shared -noxdamage -repeat -nopw \
+        8>&- >"$control/vnc.log" 2>&1 &
+    vnc_pid=$!
+    local ready=0
+    for ((attempt=0; attempt<50; attempt++)); do
+        kill -0 "$vnc_pid" 2>/dev/null || fail "x11vnc a quitté. Voir $control/vnc.log."
+        if (exec 7<>"/dev/tcp/127.0.0.1/$vnc_port") 2>/dev/null; then
+            ready=1
+            break
+        fi
+        sleep 0.1
+    done
+    (( ready )) || fail "x11vnc ne répond pas. Voir $control/vnc.log."
+    printf 'noVNC sur http://%s:%s/vnc.html?autoconnect=1&resize=scale\n' "$bind" "$web_port"
+    PYTHONPATH="$sys/usr/lib/python3/dist-packages" "$sys/usr/bin/websockify" \
+        --web "$sys/usr/share/novnc" "$bind:$web_port" "127.0.0.1:$vnc_port" 8>&- &
+    proxy_pid=$!
+    wait -n "$proxy_pid" "$vnc_pid"
+}
+
+case ${1:-help} in
+    setup) exec "$project/setup.sh" "$state" ;;
+    run) run ;;
+    viewer) viewer ;;
+    renderer)
+        use_display
+        guest "$arm/usr/bin/glxinfo.aarch64-linux-gnu" -B
+        ;;
+    input)
+        shift
+        use_display
+        native "$sys/usr/bin/xdotool" "$@"
+        ;;
+    capture)
+        [[ $# == 2 ]] || fail 'Usage ./bedrock capture fichier.png'
+        use_display
+        ffmpeg -hide_banner -loglevel error -f x11grab -draw_mouse 0 \
+            -framerate 10 -i "$DISPLAY" -frames:v 1 -update 1 -n "$2"
+        ;;
+    record)
+        [[ $# == 3 && $3 =~ ^[1-9][0-9]*$ ]] || fail 'Usage ./bedrock record fichier.mp4 secondes'
+        use_display
+        ffmpeg -hide_banner -loglevel error -f x11grab -draw_mouse 0 \
+            -framerate 15 -i "$DISPLAY" -t "$3" -c:v libx264 -preset ultrafast \
+            -pix_fmt yuv420p -movflags +faststart -n "$2"
+        ;;
+    help|-h|--help)
+        printf '%s\n' 'Usage ./bedrock {setup|run|viewer|renderer|input …|capture image.png|record video.mp4 secondes}'
+        ;;
+    *) fail 'Commande inconnue. Voir ./bedrock help.' ;;
+esac
