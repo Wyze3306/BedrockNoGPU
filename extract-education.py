@@ -21,10 +21,10 @@ def extract(installer, destination):
     ) as archive:
         marker = archive.rfind(ARCHIVE_MARKER, max(0, len(archive) - 16384))
         if marker < 64:
-            raise ValueError("Signature Advanced Installer introuvable.")
+            raise ValueError("Advanced Installer archive signature not found.")
         version, end, position = struct.unpack_from("<3I", archive, marker - 52)
         if version != 100 or not 0 < position < end == marker - 64:
-            raise ValueError("Table Advanced Installer inattendue.")
+            raise ValueError("Unexpected Advanced Installer file table.")
 
         extracted = set()
         while position + ENTRY.size <= end:
@@ -32,12 +32,12 @@ def extract(installer, destination):
             name_start = position + ENTRY.size
             position = name_start + name_length * 2
             if position > end or offset + size > end:
-                raise ValueError("Entrée Advanced Installer hors limites.")
+                raise ValueError("Advanced Installer file entry is out of bounds.")
             name = archive[name_start:position].decode("utf-16le").rstrip("\0")
             if name not in PAYLOAD:
                 continue
             if flags != 2 or size < 512 or name in extracted:
-                raise ValueError(f"Entrée Advanced Installer inattendue pour {name}.")
+                raise ValueError(f"Unexpected Advanced Installer file entry for {name}.")
             with (destination / name).open("xb") as output:
                 # This archive format inverts the first 512 bytes of the payload.
                 output.write(archive[offset:offset + 512].translate(XOR_HEADER))
@@ -46,13 +46,13 @@ def extract(installer, destination):
                 while remaining:
                     chunk = source.read(min(remaining, 8 << 20))
                     if not chunk:
-                        raise ValueError(f"Fin prématurée du fichier {name}.")
+                        raise ValueError(f"Unexpected end of file while extracting {name}.")
                     output.write(chunk)
                     remaining -= len(chunk)
             extracted.add(name)
 
         if position != end or extracted != PAYLOAD:
-            raise ValueError("Le MSI ou son cabinet manque dans l’installateur.")
+            raise ValueError("The installer is missing the MSI or cabinet.")
 
 
 if __name__ == "__main__":

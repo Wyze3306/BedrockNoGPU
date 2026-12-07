@@ -1,16 +1,16 @@
-Vérification du rendu dans le VPS
-CPU quota (microsecondes par période)
+CPU rendering check on the VPS
+CPU quota (microseconds per period)
 400000 100000
 /dev/dri absent
 /dev/nvidia0 absent
 /dev/kfd absent
 
-Contexte OpenGL de l’affichage
+Display OpenGL context
     Accelerated: no
 OpenGL renderer string: llvmpipe (LLVM 19.1.7, 128 bits)
 OpenGL ES profile version string: OpenGL ES 3.2 Mesa 25.0.7-2+deb13u1
 
-Journal du client Minecraft
+Minecraft client log
 19:46:56 Info  [Launcher] Minecraft Package: com.mojang.minecrafttrialpe
 19:46:56 Info  [Launcher] Game version: 1.21.51.1
 19:46:59 Info  [Launcher] Detected Trial build

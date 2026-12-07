@@ -11,18 +11,18 @@ launcher_url=https://github.com/minecraft-linux/mcpelauncher-manifest/releases/d
 launcher_hash=35cf2abec3832d23c2873884b5ddbde1f504dfaf3d41cc55c31f8e13b3e60143
 
 if [[ $(uname -m) != x86_64 ]] || ! (/bin/bash -c '. /etc/os-release; [[ $ID == debian && $VERSION_ID == 13 ]]'); then
-    printf '%s\n' 'Ce script d’installation cible Debian 13 x86-64.' >&2
+    printf '%s\n' 'This installer requires Debian 13 x86-64.' >&2
     exit 1
 fi
 for tool in apt-get curl dpkg-deb ffmpeg flock java openssl python3 sha256sum xauth xdpyinfo; do
-    command -v "$tool" >/dev/null || { printf 'Commande manquante %s\n' "$tool" >&2; exit 1; }
+    command -v "$tool" >/dev/null || { printf 'Missing command %s\n' "$tool" >&2; exit 1; }
 done
 
 mkdir -p -- "$state/downloads"
 exec 9>"$state/run.lock"
-flock -n 9 || { printf '%s\n' 'Arrêter le client avant l’installation.' >&2; exit 1; }
+flock -n 9 || { printf '%s\n' 'Stop the client before installing.' >&2; exit 1; }
 if [[ -f $state/install/ready ]]; then
-    printf '%s\n' 'Bedrock No GPU est déjà installé.'
+    printf '%s\n' 'Bedrock No GPU is already installed.'
     exit 0
 fi
 
@@ -106,7 +106,7 @@ PY
 for apk in "$work/apks/"*.apk; do
     signer=$(java -jar "$work/sys/usr/share/java/apksigner.jar" verify --print-certs "$apk")
     if ! grep -Fxq "Signer #1 certificate SHA-256 digest: $mojang_cert" <<<"$signer"; then
-        printf 'Signature Mojang introuvable pour %s\n' "$apk" >&2
+        printf 'Mojang signature not found for %s\n' "$apk" >&2
         exit 1
     fi
 done
@@ -131,4 +131,4 @@ mkdir -- "$work/install"
 mv -- "$work/"{sys,arm,launcher,game,qemu-fcntl.so} "$work/install/"
 touch -- "$work/install/ready"
 mv -T -- "$work/install" "$state/install"
-printf '%s\n' 'Installation terminée. Démarrer avec ./bedrock run.'
+printf '%s\n' 'Installation complete. Start the client with ./bedrock run.'

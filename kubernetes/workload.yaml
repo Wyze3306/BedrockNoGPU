@@ -1,0 +1,76 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bedrock-no-gpu
+  labels:
+    app.kubernetes.io/name: bedrock-no-gpu
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 12Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bedrock-no-gpu
+  labels:
+    app.kubernetes.io/name: bedrock-no-gpu
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 1800
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bedrock-no-gpu
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bedrock-no-gpu
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        kubernetes.io/os: linux
+      containers:
+        - name: minecraft
+          image: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+          command: ["/opt/bedrock/start"]
+          env:
+            - name: BEDROCK_GDK_STATE_DIR
+              value: /data/state
+            - name: BEDROCK_GDK_SIZE
+              value: "960x540"
+            - name: BEDROCK_GDK_THREADS
+              value: "3"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 3Gi
+            limits:
+              cpu: "4"
+              memory: 6Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3000/vnc.html"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: scripts
+              mountPath: /opt/bedrock
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: scripts
+          configMap:
+            name: bedrock-no-gpu
+            defaultMode: 0555
+        - name: data
+          persistentVolumeClaim:
+            claimName: bedrock-no-gpu

@@ -1,24 +1,69 @@
 # Bedrock No GPU
 
-## Minecraft pour Windows en GDK
+Run a real Minecraft client on an x86-64 Linux machine with CPU rendering. The quick start runs the official **Minecraft Education v26.34** demo for Windows through WineGDK, Direct3D 12 and Mesa lavapipe. It opens an interactive desktop in noVNC and offers an account-free lesson.
 
-`bedrock-gdk` prépare BedrockOnLinux 3.0.0 avec WineGDK sur x86-64 et force le pilote Vulkan logiciel Mesa lavapipe. Le binaire Windows s’exécute sur le CPU x86-64 hôte. Cette voie évite la traduction ARM utilisée dans la démonstration Android ci-dessous.
+[Minecraft Education gameplay video](captures/education-partie.mp4) · [In-game screenshot](captures/education-en-jeu.png) · [Benchmark details](captures/education-mesures.txt)
 
-Sur Debian 13, installer les dépendances hôtes avec le compte administrateur.
+## Quick start on a Debian 13 VPS
+
+Download and extract `bedrock-no-gpu-v0.1.0.tar.gz` from the [release](https://github.com/Wyze3306/BedrockNoGPU/releases/tag/v0.1.0). Run the following in the extracted directory.
 
 ```bash
-sudo apt-get update
-sudo apt-get install ca-certificates curl dbus ffmpeg mesa-vulkan-drivers \
-  msitools openssl python3 vulkan-tools x11-utils x11vnc xauth xdotool xfonts-base xvfb \
-  novnc websockify
+./install.sh
+./bedrock-session
 ```
+
+The installer uses APT and requires root or `sudo`. Allow at least 8 GiB of free disk space for the first run. `bedrock-session` downloads and verifies the launcher and Microsoft installer, then starts Xvfb, the client and noVNC. Keeping the state directory makes subsequent launches reuse the game and Wine installation. Keep the command running for the duration of the session.
+
+On your own computer, forward the viewer port from the VPS.
+
+```bash
+ssh -N -L 3000:127.0.0.1:3000 user@vps
+```
+
+Open [the viewer](http://127.0.0.1:3000/vnc.html?autoconnect=1&resize=scale). Select **Try a demo lesson**, accept the demo terms and choose **Start Lesson → Hour of AI: Field Agent → Create World**. The first opening downloads the lesson. Right-click inside the world to start it.
+
+## Quick start with Kubernetes
+
+Download `kubernetes.yaml` from the [release](https://github.com/Wyze3306/BedrockNoGPU/releases/tag/v0.1.0). Apply it with a connected `kubectl` in your chosen namespace.
+
+```bash
+kubectl apply -f kubernetes.yaml
+kubectl rollout status deployment/bedrock-no-gpu --timeout=30m
+kubectl port-forward deployment/bedrock-no-gpu 3000:3000
+```
+
+Open [the viewer](http://127.0.0.1:3000/vnc.html?autoconnect=1&resize=scale) and follow the same demo steps. Use `kubectl logs -f deployment/bedrock-no-gpu` to follow the initial download. The manifest contains the release scripts and uses the public Debian image, so deployment needs only the file and cluster access.
+
+The cluster needs an amd64 Linux node, a default StorageClass for the 12 GiB claim, outbound access to Debian, GitHub and Minecraft services, and a namespace that permits container root during package installation. The game and viewer run as UID 1000. The viewer listens on pod loopback, and `kubectl port-forward` provides access. The volume keeps the installed game, Wine prefix and shader cache between pod replacements.
+
+## Controls and CPU settings
+
+From a second terminal on the VPS, in the same project directory:
+
+```bash
+./bedrock-gdk renderer
+./bedrock-gdk input keydown w sleep 1 keyup w
+./bedrock-gdk input mousemove_relative -- 36 0
+./bedrock-gdk capture screenshot.png
+./bedrock-gdk record gameplay.mp4 10
+```
+
+In Kubernetes, use `kubectl exec deployment/bedrock-no-gpu -- setpriv --reuid=1000 --regid=1000 --clear-groups /opt/bedrock/bedrock-gdk` followed by the same subcommands. Captures can be written under `/data/state` and copied with `kubectl cp`. To inspect the game log, read `/data/state/education/game.log` in the pod. On a VPS the log is `.gdk/education/game.log` by default.
+
+The default display is 960 × 540 and the demo starts with simple graphics, five chunks of render distance and MSAA off. Set `BEDROCK_GDK_SIZE=640x360` or change `BEDROCK_GDK_THREADS` when starting the session to compare settings. In Kubernetes, set these variables on the deployment. The VPS benchmark observed **28.6–30.6 visible image changes per second** at 960 × 510 with four vCPUs. The two 640 × 360 runs yielded 29.2 and 35.8. Those figures come from X11 capture during camera movement. [Benchmark details](captures/education-mesures.txt)
+
+## Minecraft for Windows GDK
+
+The manual GDK workflow uses BedrockOnLinux 3.0.0 with WineGDK and forces Mesa software Vulkan. It uses a separate Wine prefix from the Education demo. Install the VPS dependencies first.
 
 ```bash
 ./bedrock-gdk bootstrap
+./bedrock-gdk engine
 BEDROCK_GDK_SIZE=1280x800 ./bedrock-gdk screen
 ```
 
-Dans d’autres terminaux, lancer `./bedrock-gdk viewer` et `./bedrock-gdk store-login`. Utiliser le compte Microsoft qui possède Minecraft pour Windows dans la fenêtre de connexion. Sur un VPS, accéder au visualiseur par le tunnel SSH décrit ci-dessous. Le téléchargement respecte la licence Microsoft du compte.
+Start `./bedrock-gdk viewer` and `./bedrock-gdk store-login` in other terminals. Sign in with an account that has a Minecraft for Windows license. Once signed in, run:
 
 ```bash
 ./bedrock-gdk setup --mc release
@@ -26,92 +71,10 @@ Dans d’autres terminaux, lancer `./bedrock-gdk viewer` et `./bedrock-gdk store
 ./bedrock-gdk play
 ```
 
-`setup --mc release` sélectionne la version stable la plus récente du catalogue du lanceur. Au moment du test, son index listait **1.26.65.1** en tête. L’installation initiale télécharge aussi WineGDK et le runtime Steam. Après la connexion, on peut relancer `screen` avec sa taille par défaut de 960 × 540 pour limiter le nombre de pixels calculés. `BEDROCK_GDK_THREADS` règle le nombre de threads Mesa et le cache de shaders est réutilisé entre les lancements. `renderer`, `input`, `capture` et `record` restent utilisables depuis la CLI.
+The launcher selects the current stable release from its catalog. Use `./bedrock-gdk versions` to see the available builds. At the time of the renderer test, the latest catalog entry was **1.26.65.1**. The official package is encrypted and installation requires Microsoft sign-in. Direct3D 12 rendering and pixel readback were verified on the CPU. The commercial GDK gameplay benchmark remains pending. [Renderer evidence](captures/rendu-gdk.txt) · [BedrockOnLinux](https://github.com/Wyze3306/BedrockOnLinux) · [Minecraft trial](https://www.minecraft.net/en-us/free-trial)
 
-`tune vulkan` désactive le ray tracing. Pour comparer à l’autre moteur fourni par BedrockOnLinux, `tune opengl` sélectionne le moteur de compatibilité au lancement suivant. Pour mesurer la fluidité, garder le même monde et la même résolution, sélectionner les graphismes simples et régler la distance de rendu à quatre chunks dans Minecraft.
+## Android trial
 
-Dans l’affichage Xvfb du projet, le script utilise l’option documentée `BOL_ALLOW_UNSAFE_GPU=1` de BedrockOnLinux pour autoriser le rendu logiciel intentionnel. `renderer` doit indiquer `PHYSICAL_DEVICE_TYPE_CPU`. Le [test Direct3D 12](captures/rendu-gdk.txt) a vérifié la création d’un périphérique, le rendu dans une image de 960 × 540 et la relecture du pixel calculé par le CPU. Le paquet GDK 1.26.65.1 est chiffré et le lanceur demande une licence à l’installation. Le client GDK reste à valider en jeu. [Essai Windows de Minecraft](https://www.minecraft.net/fr-fr/free-trial)
+The legacy `./bedrock setup` and `./bedrock run` commands run Minecraft Trial **1.21.51** for Android using QEMU user-mode ARM64 translation and Mesa llvmpipe. Install `default-jre-headless` alongside the VPS packages before running setup. The configured Debian repositories must provide amd64 and arm64 packages.
 
-[BedrockOnLinux et ses prérequis](https://github.com/Wyze3306/BedrockOnLinux)
-
-## Démo Windows sans compte sur CPU
-
-La leçon officielle de **Minecraft Education v26.34** tourne en jeu avec WineGDK, Direct3D 12, vkd3d-proton et Mesa lavapipe. Ce test utilise le client Windows x86-64 de Minecraft Education. Le jeu commercial GDK utilise son propre paquet Microsoft. [Téléchargement officiel Minecraft Education](https://education.minecraft.net/en-us/get-started/download)
-
-```bash
-./bedrock-gdk bootstrap
-./bedrock-gdk engine
-./bedrock-gdk edu-setup
-./bedrock-gdk screen
-```
-
-Dans un deuxième terminal, lancer `./bedrock-gdk edu-play`. Si la fenêtre Microsoft s’ouvre au premier démarrage, interrompre la commande et la relancer pour retrouver l’écran d’accueil avec **Try a demo lesson**. Choisir cette option, accepter les conditions de la démo, puis ouvrir **Start Lesson → Hour of AI: Field Agent → Create World**. Le jeu télécharge la leçon à la première ouverture.
-
-Dans un troisième terminal, utiliser `./bedrock-gdk input`, `./bedrock-gdk capture` ou `./bedrock-gdk viewer` pour piloter ou afficher la session.
-
-`edu-setup` vérifie le SHA-256 de l’installateur Microsoft 1.26.3400.0 et extrait le jeu dans `.gdk/education`. Prévoir 4,5 Go d’espace libre pour décompresser l’installateur. `edu-play` garde un préfixe Wine distinct du client commercial et règle les graphismes sur le mode simple, cinq chunks et MSAA désactivé au premier lancement. L’option `BEDROCK_GDK_SIZE` de `screen` reste disponible pour réduire la résolution.
-
-Le VPS de test disposait d’un quota de quatre vCPU. Une rotation de caméra dans la leçon à 960 × 510 a donné 28,6 à 30,6 images différentes par seconde dans la capture X11. À 640 × 360, les passages ont donné 29,2 et 35,8. [Capture en jeu](captures/education-en-jeu.png) · [Vidéo](captures/education-partie.mp4) · [Protocole et relevés](captures/education-mesures.txt)
-
-## Démonstration Android
-
-Lance Minecraft Trial pour Android sur Debian 13 x86-64, dans un affichage virtuel Xvfb. QEMU user traduit le binaire ARM64 et Mesa llvmpipe calcule le rendu OpenGL ES sur le CPU. Le jeu peut être piloté depuis le terminal ou affiché dans un navigateur avec noVNC.
-
-Le script installe la version 1.21.51 de l’essai gratuit de Mojang avec `mcpelauncher`. Il télécharge l’archive depuis APKPure, contrôle son SHA-256 et vérifie la signature de chaque APK. Il vérifie aussi le SHA-256 de l’AppImage publiée par le lanceur. L’installation se fait dans `.runtime` sous le compte qui lance le jeu.
-
-## Sur le VPS
-
-Sur une Debian 13 minimale, installer les outils et bibliothèques hôtes une fois, avec le compte administrateur.
-
-```bash
-sudo apt-get update
-sudo apt-get install ca-certificates curl default-jre-headless ffmpeg openssl \
-  python3 xauth x11-utils xfonts-base xvfb x11vnc
-```
-
-Le téléchargement du jeu fait environ 459 Mo. Les dépôts Debian configurés doivent fournir les paquets `amd64` et `arm64`.
-
-```bash
-./bedrock setup
-./bedrock run
-```
-
-Garder `run` actif pendant la session. Le journal est dans `.runtime/session/game.log`. Le monde et les réglages sont conservés dans `.runtime/profile`. Pour utiliser un autre répertoire, définir `BEDROCK_STATE_DIR` de la même façon dans tous les terminaux.
-
-Au premier lancement, ouvrir `Open main menu`, puis `Play` → `Create New` → `Create New World` → `Create`. Accepter le message sur le stockage local s’il apparaît. Attendre l’affichage du formulaire de création avant de cliquer sur `Create`. Le panorama peut rester seul à l’écran pendant son chargement. Sur les quatre vCPU du test, le premier monde a pris environ cinq minutes à afficher son terrain après le clic sur `Create`.
-
-## Depuis un deuxième terminal
-
-```bash
-./bedrock renderer
-./bedrock capture menu.png
-./bedrock input mousemove 160 305 sleep 0.4 mousedown 1 sleep 0.25 mouseup 1
-./bedrock input keydown w sleep 2 keyup w
-./bedrock input mousemove_relative -- 80 0
-./bedrock capture monde.png
-./bedrock record partie.mp4 8
-```
-
-`input` transmet les arguments à `xdotool`. L’exemple clique sur le bouton `Create` du formulaire en 960 × 540. Faire une capture pour repérer les boutons et attendre entre les écrans. `w` avance avec les commandes QWERTY par défaut, `space` saute et `Escape` ouvre le menu de pause. `renderer` doit indiquer `llvmpipe` et `Accelerated: no`.
-
-Par défaut, le jeu tourne en 960 × 540. Pour libérer du temps CPU, arrêter le client puis lancer `BEDROCK_WIDTH=640 BEDROCK_HEIGHT=360 ./bedrock run`. `BEDROCK_RENDER_THREADS` règle le nombre de threads llvmpipe et `BEDROCK_DISPLAY` le numéro d’affichage X11.
-
-## Depuis un navigateur
-
-Lancer `./bedrock viewer` pendant que le jeu tourne. Sur le poste depuis lequel tu joues, ouvrir un tunnel SSH vers le VPS.
-
-```bash
-ssh -N -L 3000:127.0.0.1:3000 utilisateur@vps
-```
-
-Ouvrir ensuite `http://localhost:3000/vnc.html?autoconnect=1&resize=scale`. Le serveur VNC et le visualiseur écoutent sur la boucle locale par défaut. Sur Codex Cloud, `BEDROCK_WEB_BIND=0.0.0.0 ./bedrock viewer` permet de passer par le portail HTTP privé de cet environnement. Sur un VPS ordinaire, garder la valeur par défaut et utiliser le tunnel SSH.
-
-## Périmètre de l’essai
-
-L’essai Android est limité à une session locale en survie avec la durée fixée par Mojang. La session testée désactive l’audio et la capture vidéo n’inclut pas le son. La fluidité dépend du processeur, de la résolution et de la distance d’affichage.
-
-La [capture en jeu](captures/en-jeu.png), la [vidéo de dix secondes](captures/partie.mp4) et le [journal du rendu CPU](captures/rendu-cpu.txt) proviennent de la session sur le VPS.
-
-- [Essai gratuit de Minecraft](https://www.minecraft.net/fr-fr/free-trial)
-- [Client Linux mcpelauncher](https://github.com/minecraft-linux/mcpelauncher-manifest)
-- [Archive utilisée pour le test](https://apkpure.com/minecraft-trial-game/com.mojang.minecrafttrialpe/download/1.21.51.01)
+The first world took approximately five minutes to render terrain on the test VPS. The trial uses a local survival session under Mojang's trial time limit. Its video capture has no audio. [Android gameplay](captures/partie.mp4) · [CPU renderer evidence](captures/rendu-cpu.txt)

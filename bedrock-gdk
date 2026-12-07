@@ -22,7 +22,7 @@ fail() {
 
 bootstrap() {
     [[ -x $python ]] && return 0
-    [[ $(uname -m) == x86_64 ]] || fail 'Ce paquet BedrockOnLinux cible x86-64.'
+    [[ $(uname -m) == x86_64 ]] || fail 'This BedrockOnLinux package requires x86-64.'
     local url=https://github.com/Wyze3306/BedrockOnLinux/releases/download/v3.0.0/BedrockOnLinux-3.0.0-x86_64.AppImage
     local sha=92bb5dcce50b242d48c4c044a894f5fcf47a73ecf62e6bcd0f3aa2fb27b3d35a
     mkdir -p -- "$state"
@@ -43,7 +43,7 @@ bootstrap() {
 }
 
 setup_environment() {
-    [[ -x $python ]] || fail 'Installer BedrockOnLinux avec ./bedrock-gdk bootstrap.'
+    [[ -x $python ]] || fail 'Install BedrockOnLinux with ./bedrock-gdk bootstrap.'
     mkdir -p -- "$session" "$state/data" "$state/config" "$state/cache"
     export XDG_DATA_HOME=$state/data XDG_CONFIG_HOME=$state/config XDG_CACHE_HOME=$state/cache
     export BOL_HOME=$state/data/bedrock-on-linux BOL_INPUT=x11
@@ -55,7 +55,7 @@ setup_environment() {
 
     local icd=$mesa/usr/share/vulkan/icd.d/lvp_icd.json
     [[ -r $icd ]] || icd=$mesa/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-    [[ -r $icd ]] || fail 'Installer mesa-vulkan-drivers pour obtenir le pilote Vulkan CPU.'
+    [[ -r $icd ]] || fail 'Install mesa-vulkan-drivers for software Vulkan.'
     export VK_DRIVER_FILES=$icd
     if [[ $mesa != / ]]; then
         export LD_LIBRARY_PATH=$mesa/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
@@ -76,9 +76,9 @@ screen() {
     mkdir -p -- "$session"
     local display=${BEDROCK_GDK_DISPLAY:-74} size=${BEDROCK_GDK_SIZE:-960x540}
     [[ $display =~ ^[0-9]{1,4}$ && $size =~ ^[1-9][0-9]{2,3}x[1-9][0-9]{2,3}$ ]] \
-        || fail 'Indiquer un numéro X11 et une taille du type 960x540.'
+        || fail 'Specify an X11 display number and a size such as 960x540.'
     exec 9>"$session/screen.lock"
-    flock -n 9 || fail 'Un affichage GDK tourne déjà.'
+    flock -n 9 || fail 'A GDK display is already running.'
     local runtime xvfb_pid=
     runtime=$(mktemp -d /tmp/bedrock-gdk.XXXXXX)
     cleanup() {
@@ -98,22 +98,22 @@ screen() {
         -nolisten tcp -noreset -auth "$session/xauth" 9>&- >"$session/xvfb.log" 2>&1 &
     xvfb_pid=$!
     for ((attempt=0; attempt<50; attempt++)); do
-        kill -0 "$xvfb_pid" 2>/dev/null || fail "Xvfb a quitté. Voir $session/xvfb.log."
+        kill -0 "$xvfb_pid" 2>/dev/null || fail "Xvfb exited. See $session/xvfb.log."
         if DISPLAY=":$display" XAUTHORITY="$session/xauth" xdpyinfo >/dev/null 2>&1; then
             printf '%s\n' "$display" >"$session/display"
-            printf 'Affichage GDK :%s en %s\n' "$display" "$size"
+            printf 'GDK display :%s at %s\n' "$display" "$size"
             wait "$xvfb_pid"
             exit
         fi
         sleep 0.1
     done
-    fail "Xvfb ne répond pas. Voir $session/xvfb.log."
+    fail "Xvfb is not responding. See $session/xvfb.log."
 }
 
 lock_education() {
     mkdir -p -- "$education"
     exec 8>"$education/session.lock"
-    flock -n 8 || fail 'Une opération Minecraft Education est déjà en cours.'
+    flock -n 8 || fail 'A Minecraft Education operation is already running.'
 }
 
 install_education() (
@@ -122,7 +122,7 @@ install_education() (
     local package=MinecraftEducation_x64_$edu_version
     local sha=8b3776312ab4ad9dbdb0678e5e2fe2b95adaf10946ecaac707f4caec165ba4a6
     local msi_tool=$mesa/usr/bin/msiextract
-    [[ -x $msi_tool ]] || fail 'Installer msitools pour extraire Minecraft Education.'
+    [[ -x $msi_tool ]] || fail 'Install msitools to unpack Minecraft Education.'
     local stage installer=${1:-}
     stage=$(mktemp -d -- "$education/.install.XXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
@@ -135,19 +135,19 @@ install_education() (
     python3 "$project/extract-education.py" "$installer" "$stage"
     if ! LD_LIBRARY_PATH="$mesa/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         "$msi_tool" -C "$stage/game" "$stage/$package.msi" >"$education/install.log" 2>&1; then
-        fail "Échec de l’extraction MSI. Voir $education/install.log."
+        fail "MSI extraction failed. See $education/install.log."
     fi
-    [[ -f $stage/game/APPDIR:./Minecraft.Windows.exe ]] || fail 'Le client Education manque dans le MSI.'
+    [[ -f $stage/game/APPDIR:./Minecraft.Windows.exe ]] || fail 'The MSI does not contain the Education client.'
     mv -T -- "$stage/game/APPDIR:." "$education/game"
 )
 
 play_education() {
     setup_environment
-    [[ -s $session/display ]] || fail 'Démarrer ./bedrock-gdk screen avant le lancement.'
+    [[ -s $session/display ]] || fail 'Run ./bedrock-gdk screen before starting the game.'
     local proton=$BOL_HOME/proton/GDK-Proton-xuser
     local engine=$proton/files game=$education/game
-    [[ -x $engine/bin/wine64 ]] || fail 'Installer WineGDK avec ./bedrock-gdk engine.'
-    [[ -f $game/Minecraft.Windows.exe ]] || fail 'Installer la démo avec ./bedrock-gdk edu-setup.'
+    [[ -x $engine/bin/wine64 ]] || fail 'Install WineGDK with ./bedrock-gdk engine.'
+    [[ -f $game/Minecraft.Windows.exe ]] || fail 'Install the demo with ./bedrock-gdk edu-setup.'
     lock_education
     export STEAM_COMPAT_DATA_PATH=$education/compatdata
     export STEAM_COMPAT_CLIENT_INSTALL_PATH=$education/steamcompat
@@ -162,12 +162,12 @@ play_education() {
         if ! env -u DISPLAY -u XAUTHORITY -u WAYLAND_DISPLAY SDL_VIDEODRIVER=dummy \
             'WINEDLLOVERRIDES=cryptbase=n,b;winevulkan=;dxgi=;d3d11=;d3d12=;mscoree=' \
             timeout 90s python3 "$proton/proton" run wineboot -u 8>&- >"$education/prefix.log" 2>&1; then
-            fail "Initialisation WineGDK impossible. Voir $education/prefix.log."
+            fail "WineGDK setup failed. See $education/prefix.log."
         fi
         "$engine/bin/wineserver" -k 8>&- || true
         "$engine/bin/wineserver" -w 8>&-
         [[ -s $WINEPREFIX/system.reg && -s $WINEPREFIX/user.reg ]] \
-            || fail "Préfixe WineGDK incomplet. Voir $education/prefix.log."
+            || fail "The WineGDK prefix is incomplete. See $education/prefix.log."
         touch -- "$STEAM_COMPAT_DATA_PATH/initialized"
     fi
     local options=$WINEPREFIX/drive_c/users/$(id -un)/AppData/Roaming
@@ -183,8 +183,47 @@ play_education() {
     # The CPU driver has no AMD GPU extensions. Wine's AMD probe can recurse here.
     export WINEDLLOVERRIDES='d3d12,d3d12core,d3d11,dxgi,cryptbase=n,b;amd_ags_x64,amd_ags,openxr_loader,winemenubuilder.exe,mscoree=d'
     cd -- "$game"
-    printf 'Minecraft Education %s. Journal dans %s\n' "$edu_version" "$education/game.log"
-    "$engine/bin/wine64" "$game/Minecraft.Windows.exe" 8>&- >"$education/game.log" 2>&1
+    printf 'Minecraft Education %s. Log file %s\n' "$edu_version" "$education/game.log"
+    local game_pid
+    start_game() {
+        "$engine/bin/wine64" "$game/Minecraft.Windows.exe" 8>&- >"$education/game.log" 2>&1 &
+        game_pid=$!
+    }
+    stop_game() {
+        "$engine/bin/wineserver" -k 8>&- >/dev/null 2>&1 || true
+        wait "$game_pid" 2>/dev/null || true
+        "$engine/bin/wineserver" -w 8>&-
+    }
+    trap 'stop_game; exit 130' INT
+    trap 'stop_game; exit 143' TERM
+    local first_run=false
+    [[ -s ${options%/*}/telemetry_info.json ]] || first_run=true
+    start_game
+    if [[ $first_run == true ]]; then
+        # A fresh profile can open Microsoft sign-in automatically. Relaunch
+        # once so the welcome screen offers the built-in account-free demo.
+        local attempt settle profile=${options%/*}
+        for ((attempt=0; attempt<240; attempt++)); do
+            kill -0 "$game_pid" 2>/dev/null || break
+            if "$project/bedrock-gdk" input search --onlyvisible --all --pid "$game_pid" \
+                --name '^Sign In$' windowclose %@ 8>&- >/dev/null 2>&1; then
+                # Let the game persist its first-run state after dismissing sign-in.
+                for ((settle=0; settle<40; settle++)); do
+                    if [[ -s $profile/telemetry_info.json && ! -e $profile/menu_load_lock &&
+                        ! -e $profile/resource_init_lock ]]; then
+                        break
+                    fi
+                    sleep 0.25
+                done
+                printf '%s\n' 'Restarting the client to show the demo link.'
+                stop_game
+                start_game
+                break
+            fi
+            sleep 0.5
+        done
+    fi
+    wait "$game_pid" || fail "Minecraft Education exited. See $education/game.log."
 }
 
 case ${1:-help} in
@@ -199,12 +238,22 @@ case ${1:-help} in
         exec "$mesa/usr/bin/vulkaninfo" --summary
         ;;
     engine)
+        [[ $# == 1 || ( $# == 2 && $2 == --wine-only ) ]] || fail 'Usage ./bedrock-gdk engine [--wine-only]'
         setup_environment
         export PYTHONPATH=$app/usr/bin
-        exec "$python" -c 'from bol.prefix import ensure_umu; from bol.winegdk import ensure_winegdk; ensure_winegdk(); ensure_umu()'
+        exec "$python" - "${2:-}" <<'PY'
+import sys
+
+from bol.prefix import ensure_umu
+from bol.winegdk import ensure_winegdk
+
+ensure_winegdk()
+if not sys.argv[1]:
+    ensure_umu()
+PY
         ;;
     edu-setup)
-        (( $# <= 2 )) || fail 'Usage ./bedrock-gdk edu-setup [installateur.exe]'
+        (( $# <= 2 )) || fail 'Usage ./bedrock-gdk edu-setup [installer.exe]'
         install_education "${2:-}"
         ;;
     edu-play) play_education ;;
@@ -212,7 +261,7 @@ case ${1:-help} in
         case ${2:-vulkan} in
             vulkan) renderer=auto ;;
             opengl) renderer=opengl ;;
-            *) fail 'Choisir vulkan ou opengl.' ;;
+            *) fail 'Choose vulkan or opengl.' ;;
         esac
         setup_environment
         export PYTHONPATH=$app/usr/bin
@@ -229,7 +278,7 @@ PY
         ;;
     store-login|login)
         setup_environment
-        [[ -s $session/display ]] || fail 'Démarrer ./bedrock-gdk screen avant la connexion.'
+        [[ -s $session/display ]] || fail 'Run ./bedrock-gdk screen before signing in.'
         exec dbus-run-session -- "$python" "$cli" "$@"
         ;;
     setup|play|versions|doctor|instances)
@@ -237,7 +286,7 @@ PY
         exec "$python" "$cli" "$@"
         ;;
     help|-h|--help)
-        printf '%s\n' 'Usage ./bedrock-gdk {bootstrap|screen|engine|renderer|tune [vulkan|opengl]|store-login|login|setup|play|edu-setup [installateur.exe]|edu-play|versions|viewer|input|capture|record|doctor|instances}'
+        printf '%s\n' 'Usage ./bedrock-gdk {bootstrap|screen|engine [--wine-only]|renderer|tune [vulkan|opengl]|store-login|login|setup|play|edu-setup [installer.exe]|edu-play|versions|viewer|input|capture|record|doctor|instances}'
         ;;
-    *) fail 'Commande inconnue. Voir ./bedrock-gdk help.' ;;
+    *) fail 'Unknown command. See ./bedrock-gdk help.' ;;
 esac

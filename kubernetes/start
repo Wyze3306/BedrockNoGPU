@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+"$project/install.sh"
+
+if ! getent passwd 1000 >/dev/null; then
+    useradd --uid 1000 --no-create-home --home-dir /data/home --shell /usr/sbin/nologin bedrock
+fi
+install -d -o 1000 -g 1000 -m 0700 /data/home /data/state
+
+export HOME=/data/home BEDROCK_GDK_STATE_DIR=/data/state
+exec /usr/bin/tini -- setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+    "$project/bedrock-session"

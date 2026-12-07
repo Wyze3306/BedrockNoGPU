@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+state=$(realpath -m -- "${BEDROCK_GDK_STATE_DIR:-$project/.gdk}")
+export BEDROCK_GDK_STATE_DIR=$state
+cli=$project/bedrock-gdk
+
+mkdir -p -- "$state"
+exec 7>"$state/education-session.lock"
+if ! flock -n 7; then
+    printf '%s\n' 'An Education session is already running in this directory.' >&2
+    exit 1
+fi
+
+children=()
+cleanup() {
+    if (( ${#children[@]} > 0 )); then
+        kill "${children[@]}" 2>/dev/null || true
+        wait "${children[@]}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+"$cli" bootstrap 7>&-
+"$cli" engine --wine-only 7>&-
+"$cli" edu-setup 7>&-
+
+"$cli" screen 7>&- &
+screen=$!
+children+=("$screen")
+for ((attempt=0; attempt<60; attempt++)); do
+    if [[ -s $state/session/display ]] &&
+        DISPLAY=":$(cat "$state/session/display")" XAUTHORITY="$state/session/xauth" \
+        xdpyinfo >/dev/null 2>&1; then
+        break
+    fi
+    if ! kill -0 "$screen" 2>/dev/null; then
+        wait "$screen"
+        exit 1
+    fi
+    sleep 0.1
+done
+if (( attempt == 60 )); then
+    printf 'The X11 display did not start. See %s/session/xvfb.log.\n' "$state" >&2
+    exit 1
+fi
+
+"$cli" edu-play 7>&- &
+children+=("$!")
+"$cli" viewer 7>&- &
+children+=("$!")
+wait -n "${children[@]}"
