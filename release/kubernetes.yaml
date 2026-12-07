@@ -1,0 +1,700 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bedrock-no-gpu
+  labels:
+    app.kubernetes.io/name: bedrock-no-gpu
+data:
+  install.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    . /etc/os-release
+    if [[ $ID != debian || $VERSION_ID != 13 || $(uname -m) != x86_64 ]]; then
+        printf '%s\n' 'The installer requires Debian 13 on x86-64.' >&2
+        exit 1
+    fi
+
+    elevate=()
+    if (( EUID != 0 )); then
+        elevate=(sudo)
+    fi
+
+    "${elevate[@]}" apt-get update
+    "${elevate[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates curl dbus ffmpeg libasound2t64 libgl1 libglx-mesa0 \
+        libgnutls30t64 libnss3 libpulse0 libvulkan1 libxcursor1 libxi6 libxinerama1 \
+        libxrandr2 libxrender1 libxss1 libxtst6 mesa-vulkan-drivers msitools \
+        novnc openssl python3 tini util-linux vulkan-tools websockify \
+        x11-utils x11vnc xauth xdotool xfonts-base xvfb
+  bedrock: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    state=$(realpath -m -- "${BEDROCK_STATE_DIR:-$project/.runtime}")
+    install=$state/install
+    sys=${BEDROCK_TOOLS_ROOT:-$install/sys}
+    arm=$install/arm
+    launcher=$install/launcher/usr/bin/mcpelauncher-client
+    control=$state/session
+    width=${BEDROCK_WIDTH:-960}
+    height=${BEDROCK_HEIGHT:-540}
+    web_port=${BEDROCK_WEB_PORT:-3000}
+
+    fail() {
+        printf '%s\n' "$*" >&2
+        exit 1
+    }
+
+    use_display() {
+        [[ -s $control/display ]] || fail 'Start the client with ./bedrock run.'
+        export DISPLAY
+        DISPLAY=":$(cat "$control/display")"
+        export XAUTHORITY=$control/xauth
+    }
+
+    native() {
+        export LD_LIBRARY_PATH="$sys/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        exec "$@"
+    }
+
+    software() {
+        export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+        export LP_NUM_THREADS=${BEDROCK_RENDER_THREADS:-2}
+    }
+
+    guest() {
+        software
+        export LIBGL_DRIVERS_PATH=$arm/usr/lib/aarch64-linux-gnu/dri
+        export __EGL_VENDOR_LIBRARY_FILENAMES=$arm/usr/share/glvnd/egl_vendor.d/50_mesa.json
+        exec "$sys/usr/bin/qemu-aarch64" -L "$arm" \
+            -E "LD_LIBRARY_PATH=$arm/usr/lib/aarch64-linux-gnu:$install/launcher/usr/lib" "$@"
+    }
+
+    run() {
+        [[ -x $launcher && -r $install/game/lib/arm64-v8a/libminecraftpe.so && -s $install/qemu-fcntl.so ]] \
+            || fail 'Install the client with ./bedrock setup.'
+        [[ $width =~ ^[1-9][0-9]{2,3}$ && $height =~ ^[1-9][0-9]{2,3}$ ]] \
+            || fail 'Use a width and height between 100 and 9999 pixels.'
+        umask 077
+        mkdir -p -- "$control" "$state/profile" "$state/cache"
+        exec 9>"$state/run.lock"
+        flock -n 9 || fail 'A session is already running in this directory.'
+
+        xvfb_pid= game_pid= focus_pid=
+        local display_number
+        cleanup() {
+            [[ -z $focus_pid ]] || kill "$focus_pid" 2>/dev/null || true
+            [[ -z $game_pid ]] || kill "$game_pid" 2>/dev/null || true
+            [[ -z $xvfb_pid ]] || kill "$xvfb_pid" 2>/dev/null || true
+            wait 2>/dev/null || true
+            rm -f -- "$control/display"
+        }
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+
+        printf '%s\n' "${BEDROCK_DISPLAY:-72}" >"$control/display"
+        display_number=$(cat "$control/display")
+        [[ $display_number =~ ^[0-9]{1,4}$ ]] || fail 'BEDROCK_DISPLAY must be an X11 display number.'
+        use_display
+        touch -- "$XAUTHORITY"
+        xauth -f "$XAUTHORITY" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$(openssl rand -hex 16)"
+
+        software
+        native "$sys/usr/bin/Xvfb" "$DISPLAY" -screen 0 "${width}x${height}x24" \
+            +extension GLX -noreset -nolisten tcp -auth "$XAUTHORITY" \
+            9>&- >"$control/xvfb.log" 2>&1 &
+        xvfb_pid=$!
+        for ((attempt=0; attempt<50; attempt++)); do
+            kill -0 "$xvfb_pid" 2>/dev/null || fail "Xvfb exited. See $control/xvfb.log."
+            xdpyinfo >/dev/null 2>&1 && break
+            sleep 0.1
+        done
+        xdpyinfo >/dev/null 2>&1 || fail "Xvfb is not responding. See $control/xvfb.log."
+
+        export XDG_RUNTIME_DIR=$control SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy EGL_PLATFORM=x11
+        printf 'Bedrock client on %s. Log file %s\n' "$DISPLAY" "$control/game.log"
+        guest -E "LD_PRELOAD=$install/qemu-fcntl.so" "$launcher" \
+            --game-dir "$install/game" --data-dir "$state/profile" \
+            --cache-dir "$state/cache" --width "$width" --height "$height" \
+            --free-only --force-opengles --disable-fmod \
+            9>&- >"$control/game.log" 2>&1 &
+        game_pid=$!
+        native timeout 30s "$sys/usr/bin/xdotool" \
+            search --sync --onlyvisible --name '^Minecraft$' windowfocus \
+            9>&- >"$control/focus.log" 2>&1 &
+        focus_pid=$!
+        wait "$game_pid" || fail "The client exited. See $control/game.log."
+    }
+
+    viewer() {
+        use_display
+        xdpyinfo >/dev/null 2>&1 || fail 'The X11 display is not responding.'
+        local vnc_port=${BEDROCK_VNC_PORT:-5972} bind=${BEDROCK_WEB_BIND:-127.0.0.1}
+        vnc_pid= proxy_pid=
+        exec 8>"$state/viewer.lock"
+        flock -n 8 || fail 'A viewer is already running in this directory.'
+        cleanup_viewer() {
+            [[ -z $proxy_pid ]] || kill "$proxy_pid" 2>/dev/null || true
+            [[ -z $vnc_pid ]] || kill "$vnc_pid" 2>/dev/null || true
+            wait 2>/dev/null || true
+        }
+        trap cleanup_viewer EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        native "$sys/usr/bin/x11vnc" -display "$DISPLAY" -auth "$XAUTHORITY" \
+            -localhost -no6 -rfbport "$vnc_port" -forever -shared -noxdamage -repeat -nopw \
+            8>&- >"$control/vnc.log" 2>&1 &
+        vnc_pid=$!
+        local ready=0
+        for ((attempt=0; attempt<50; attempt++)); do
+            kill -0 "$vnc_pid" 2>/dev/null || fail "x11vnc exited. See $control/vnc.log."
+            if (exec 7<>"/dev/tcp/127.0.0.1/$vnc_port") 2>/dev/null; then
+                ready=1
+                break
+            fi
+            sleep 0.1
+        done
+        (( ready )) || fail "x11vnc is not responding. See $control/vnc.log."
+        printf 'noVNC at http://%s:%s/vnc.html?autoconnect=1&resize=scale\n' "$bind" "$web_port"
+        PYTHONPATH="$sys/usr/lib/python3/dist-packages" "$sys/usr/bin/websockify" \
+            --web "$sys/usr/share/novnc" "$bind:$web_port" "127.0.0.1:$vnc_port" 8>&- &
+        proxy_pid=$!
+        wait -n "$proxy_pid" "$vnc_pid"
+    }
+
+    case ${1:-help} in
+        setup) exec "$project/setup.sh" "$state" ;;
+        run) run ;;
+        viewer) viewer ;;
+        renderer)
+            use_display
+            guest "$arm/usr/bin/glxinfo.aarch64-linux-gnu" -B
+            ;;
+        input)
+            shift
+            use_display
+            native "$sys/usr/bin/xdotool" "$@"
+            ;;
+        capture)
+            [[ $# == 2 ]] || fail 'Usage ./bedrock capture file.png'
+            use_display
+            ffmpeg -hide_banner -loglevel error -f x11grab -draw_mouse 0 \
+                -framerate 10 -i "$DISPLAY" -frames:v 1 -update 1 -n "$2"
+            ;;
+        record)
+            [[ $# == 3 && $3 =~ ^[1-9][0-9]*$ ]] || fail 'Usage ./bedrock record file.mp4 seconds'
+            use_display
+            ffmpeg -hide_banner -loglevel error -f x11grab -draw_mouse 0 \
+                -framerate 15 -i "$DISPLAY" -t "$3" -c:v libx264 -preset ultrafast \
+                -pix_fmt yuv420p -movflags +faststart -n "$2"
+            ;;
+        help|-h|--help)
+            printf '%s\n' 'Usage ./bedrock {setup|run|viewer|renderer|input ...|capture image.png|record video.mp4 seconds}'
+            ;;
+        *) fail 'Unknown command. See ./bedrock help.' ;;
+    esac
+  bedrock-gdk: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    umask 077
+
+    project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    state=$(realpath -m -- "${BEDROCK_GDK_STATE_DIR:-$project/.gdk}")
+    tools=${BEDROCK_GDK_TOOLS_ROOT:-/}
+    mesa=${BEDROCK_GDK_MESA_ROOT:-/}
+    [[ ! -d $state/install/sys || $tools != / ]] || tools=$state/install/sys
+    [[ ! -d $state/sys/usr/share/vulkan/icd.d || $mesa != / ]] || mesa=$state/sys
+    app=$state/squashfs-root
+    python=$app/usr/python/bin/python3.12
+    cli=$app/usr/bin/bedrock-on-linux
+    session=$state/session
+    education=$state/education
+    edu_version=1.26.3400.0
+
+    fail() {
+        printf '%s\n' "$*" >&2
+        exit 1
+    }
+
+    bootstrap() {
+        [[ -x $python ]] && return 0
+        [[ $(uname -m) == x86_64 ]] || fail 'This BedrockOnLinux package requires x86-64.'
+        local url=https://github.com/Wyze3306/BedrockOnLinux/releases/download/v3.0.0/BedrockOnLinux-3.0.0-x86_64.AppImage
+        local sha=92bb5dcce50b242d48c4c044a894f5fcf47a73ecf62e6bcd0f3aa2fb27b3d35a
+        mkdir -p -- "$state"
+        exec 9>"$state/bootstrap.lock"
+        flock 9
+        [[ -x $python ]] && return 0
+        local stage
+        stage=$(mktemp -d -- "$state/.download.XXXXXX")
+        (
+            trap 'rm -rf -- "$stage"' EXIT
+            cd -- "$stage"
+            curl --fail --location --retry 2 --max-time 300 --output launcher.AppImage "$url"
+            printf '%s  %s\n' "$sha" launcher.AppImage | sha256sum -c
+            chmod u+x launcher.AppImage
+            ./launcher.AppImage --appimage-extract >/dev/null
+            mv -T -- squashfs-root "$app"
+        )
+    }
+
+    setup_environment() {
+        [[ -x $python ]] || fail 'Install BedrockOnLinux with ./bedrock-gdk bootstrap.'
+        mkdir -p -- "$session" "$state/data" "$state/config" "$state/cache"
+        export XDG_DATA_HOME=$state/data XDG_CONFIG_HOME=$state/config XDG_CACHE_HOME=$state/cache
+        export BOL_HOME=$state/data/bedrock-on-linux BOL_INPUT=x11
+        export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe LP_NUM_THREADS=${BEDROCK_GDK_THREADS:-3}
+        export MESA_SHADER_CACHE_DIR=$state/cache MESA_SHADER_CACHE_MAX_SIZE=1G
+        export SSL_CERT_FILE=${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}
+        export REQUESTS_CA_BUNDLE=${REQUESTS_CA_BUNDLE:-$SSL_CERT_FILE}
+        unset PYTHONHOME PYTHONPATH VK_ICD_FILENAMES
+
+        local icd=$mesa/usr/share/vulkan/icd.d/lvp_icd.json
+        [[ -r $icd ]] || icd=$mesa/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        [[ -r $icd ]] || fail 'Install mesa-vulkan-drivers for software Vulkan.'
+        export VK_DRIVER_FILES=$icd
+        if [[ $mesa != / ]]; then
+            export LD_LIBRARY_PATH=$mesa/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+        fi
+        if [[ -s $session/display ]]; then
+            export DISPLAY XAUTHORITY=$session/xauth
+            DISPLAY=":$(cat "$session/display")"
+            # This display is deliberately virtual and the Vulkan loader can only see lavapipe.
+            export BOL_ALLOW_UNSAFE_GPU=1
+        fi
+        if [[ -s $session/runtime-dir ]]; then
+            export XDG_RUNTIME_DIR
+            XDG_RUNTIME_DIR=$(cat "$session/runtime-dir")
+        fi
+    }
+
+    screen() {
+        mkdir -p -- "$session"
+        local display=${BEDROCK_GDK_DISPLAY:-74} size=${BEDROCK_GDK_SIZE:-960x540}
+        [[ $display =~ ^[0-9]{1,4}$ && $size =~ ^[1-9][0-9]{2,3}x[1-9][0-9]{2,3}$ ]] \
+            || fail 'Specify an X11 display number and a size such as 960x540.'
+        exec 9>"$session/screen.lock"
+        flock -n 9 || fail 'A GDK display is already running.'
+        local runtime xvfb_pid=
+        runtime=$(mktemp -d /tmp/bedrock-gdk.XXXXXX)
+        cleanup() {
+            [[ -z $xvfb_pid ]] || kill "$xvfb_pid" 2>/dev/null || true
+            wait 2>/dev/null || true
+            rm -f -- "$session/display" "$session/runtime-dir"
+            rm -rf -- "$runtime"
+        }
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        printf '%s\n' "$runtime" >"$session/runtime-dir"
+        touch -- "$session/xauth"
+        xauth -f "$session/xauth" add ":$display" MIT-MAGIC-COOKIE-1 "$(openssl rand -hex 16)"
+        export LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe
+        "$tools/usr/bin/Xvfb" ":$display" -screen 0 "${size}x24" +extension GLX \
+            -nolisten tcp -noreset -auth "$session/xauth" 9>&- >"$session/xvfb.log" 2>&1 &
+        xvfb_pid=$!
+        for ((attempt=0; attempt<50; attempt++)); do
+            kill -0 "$xvfb_pid" 2>/dev/null || fail "Xvfb exited. See $session/xvfb.log."
+            if DISPLAY=":$display" XAUTHORITY="$session/xauth" xdpyinfo >/dev/null 2>&1; then
+                printf '%s\n' "$display" >"$session/display"
+                printf 'GDK display :%s at %s\n' "$display" "$size"
+                wait "$xvfb_pid"
+                exit
+            fi
+            sleep 0.1
+        done
+        fail "Xvfb is not responding. See $session/xvfb.log."
+    }
+
+    lock_education() {
+        mkdir -p -- "$education"
+        exec 8>"$education/session.lock"
+        flock -n 8 || fail 'A Minecraft Education operation is already running.'
+    }
+
+    install_education() (
+        lock_education
+        [[ ! -f $education/game/Minecraft.Windows.exe ]] || return 0
+        local package=MinecraftEducation_x64_$edu_version
+        local sha=8b3776312ab4ad9dbdb0678e5e2fe2b95adaf10946ecaac707f4caec165ba4a6
+        local msi_tool=$mesa/usr/bin/msiextract
+        [[ -x $msi_tool ]] || fail 'Install msitools to unpack Minecraft Education.'
+        local stage installer=${1:-}
+        stage=$(mktemp -d -- "$education/.install.XXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+        if [[ -z $installer ]]; then
+            installer=$stage/setup.exe
+            curl --fail --location --retry 2 --max-time 900 --output "$installer" \
+                "https://downloads.minecrafteduservices.com/retailbuilds/Msi/x64/$package.exe"
+        fi
+        printf '%s  %s\n' "$sha" "$installer" | sha256sum -c
+        python3 "$project/extract-education.py" "$installer" "$stage"
+        if ! LD_LIBRARY_PATH="$mesa/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$msi_tool" -C "$stage/game" "$stage/$package.msi" >"$education/install.log" 2>&1; then
+            fail "MSI extraction failed. See $education/install.log."
+        fi
+        [[ -f $stage/game/APPDIR:./Minecraft.Windows.exe ]] || fail 'The MSI does not contain the Education client.'
+        mv -T -- "$stage/game/APPDIR:." "$education/game"
+    )
+
+    play_education() {
+        setup_environment
+        [[ -s $session/display ]] || fail 'Run ./bedrock-gdk screen before starting the game.'
+        local proton=$BOL_HOME/proton/GDK-Proton-xuser
+        local engine=$proton/files game=$education/game
+        [[ -x $engine/bin/wine64 ]] || fail 'Install WineGDK with ./bedrock-gdk engine.'
+        [[ -f $game/Minecraft.Windows.exe ]] || fail 'Install the demo with ./bedrock-gdk edu-setup.'
+        lock_education
+        export STEAM_COMPAT_DATA_PATH=$education/compatdata
+        export STEAM_COMPAT_CLIENT_INSTALL_PATH=$education/steamcompat
+        export WINEPREFIX=$STEAM_COMPAT_DATA_PATH/pfx PROTON_USE_WOW64=1
+        export WINEDEBUG=${WINEDEBUG:--all,err+all}
+        mkdir -p -- "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH"
+        if [[ ! -f $STEAM_COMPAT_DATA_PATH/initialized ]]; then
+            local system32=$WINEPREFIX/drive_c/windows/system32
+            mkdir -p -- "$system32"
+            # WineGDK's advapi32 needs the native RNG before wineboot starts its services.
+            cp -- "$engine/lib/wine/x86_64-windows/cryptbase.dll" "$system32/"
+            if ! env -u DISPLAY -u XAUTHORITY -u WAYLAND_DISPLAY SDL_VIDEODRIVER=dummy \
+                'WINEDLLOVERRIDES=cryptbase=n,b;winevulkan=;dxgi=;d3d11=;d3d12=;mscoree=' \
+                timeout 90s python3 "$proton/proton" run wineboot -u 8>&- >"$education/prefix.log" 2>&1; then
+                fail "WineGDK setup failed. See $education/prefix.log."
+            fi
+            "$engine/bin/wineserver" -k 8>&- || true
+            "$engine/bin/wineserver" -w 8>&-
+            [[ -s $WINEPREFIX/system.reg && -s $WINEPREFIX/user.reg ]] \
+                || fail "The WineGDK prefix is incomplete. See $education/prefix.log."
+            touch -- "$STEAM_COMPAT_DATA_PATH/initialized"
+        fi
+        local options=$WINEPREFIX/drive_c/users/$(id -un)/AppData/Roaming
+        options+=/'Minecraft Education Edition/games/com.mojang/minecraftpe/options.txt'
+        if [[ ! -f $options ]]; then
+            mkdir -p -- "$(dirname -- "$options")"
+            printf '%s\n' game_edufirstlogin:0 game_demo_edufirstlogin:1 gfx_viewdistance:80 gfx_msaa:1 \
+                gfx_fancyskies:0 gfx_edu_vsync:0 graphics_mode:0 >"$options"
+        fi
+        cp -- "$engine/lib/wine/vkd3d-proton/x86_64-windows/"{d3d12,d3d12core}.dll "$game/"
+        cp -- "$engine/lib/wine/dxvk/x86_64-windows/"{dxgi,d3d11}.dll "$game/"
+        export VKD3D_CONFIG=nodxr
+        # The CPU driver has no AMD GPU extensions. Wine's AMD probe can recurse here.
+        export WINEDLLOVERRIDES='d3d12,d3d12core,d3d11,dxgi,cryptbase=n,b;amd_ags_x64,amd_ags,openxr_loader,winemenubuilder.exe,mscoree=d'
+        cd -- "$game"
+        printf 'Minecraft Education %s. Log file %s\n' "$edu_version" "$education/game.log"
+        local game_pid
+        start_game() {
+            "$engine/bin/wine64" "$game/Minecraft.Windows.exe" 8>&- >"$education/game.log" 2>&1 &
+            game_pid=$!
+        }
+        stop_game() {
+            "$engine/bin/wineserver" -k 8>&- >/dev/null 2>&1 || true
+            wait "$game_pid" 2>/dev/null || true
+            "$engine/bin/wineserver" -w 8>&-
+        }
+        trap 'stop_game; exit 130' INT
+        trap 'stop_game; exit 143' TERM
+        local first_run=false
+        [[ -s ${options%/*}/telemetry_info.json ]] || first_run=true
+        start_game
+        if [[ $first_run == true ]]; then
+            # A fresh profile can open Microsoft sign-in automatically. Relaunch
+            # once so the welcome screen offers the built-in account-free demo.
+            local attempt settle profile=${options%/*}
+            for ((attempt=0; attempt<240; attempt++)); do
+                kill -0 "$game_pid" 2>/dev/null || break
+                if "$project/bedrock-gdk" input search --onlyvisible --all --pid "$game_pid" \
+                    --name '^Sign In$' windowclose %@ 8>&- >/dev/null 2>&1; then
+                    # Let the game persist its first-run state after dismissing sign-in.
+                    for ((settle=0; settle<40; settle++)); do
+                        if [[ -s $profile/telemetry_info.json && ! -e $profile/menu_load_lock &&
+                            ! -e $profile/resource_init_lock ]]; then
+                            break
+                        fi
+                        sleep 0.25
+                    done
+                    printf '%s\n' 'Restarting the client to show the demo link.'
+                    stop_game
+                    start_game
+                    break
+                fi
+                sleep 0.5
+            done
+        fi
+        wait "$game_pid" || fail "Minecraft Education exited. See $education/game.log."
+    }
+
+    case ${1:-help} in
+        bootstrap) bootstrap ;;
+        screen) screen ;;
+        viewer|input|capture|record)
+            export BEDROCK_STATE_DIR=$state BEDROCK_TOOLS_ROOT=$tools
+            exec "$project/bedrock" "$@"
+            ;;
+        renderer)
+            setup_environment
+            exec "$mesa/usr/bin/vulkaninfo" --summary
+            ;;
+        engine)
+            [[ $# == 1 || ( $# == 2 && $2 == --wine-only ) ]] || fail 'Usage ./bedrock-gdk engine [--wine-only]'
+            setup_environment
+            export PYTHONPATH=$app/usr/bin
+            exec "$python" - "${2:-}" <<'PY'
+    import sys
+
+    from bol.prefix import ensure_umu
+    from bol.winegdk import ensure_winegdk
+
+    ensure_winegdk()
+    if not sys.argv[1]:
+        ensure_umu()
+    PY
+            ;;
+        edu-setup)
+            (( $# <= 2 )) || fail 'Usage ./bedrock-gdk edu-setup [installer.exe]'
+            install_education "${2:-}"
+            ;;
+        edu-play) play_education ;;
+        tune)
+            case ${2:-vulkan} in
+                vulkan) renderer=auto ;;
+                opengl) renderer=opengl ;;
+                *) fail 'Choose vulkan or opengl.' ;;
+            esac
+            setup_environment
+            export PYTHONPATH=$app/usr/bin
+            exec "$python" - "$renderer" <<'PY'
+    import sys
+
+    from bol.util import load_settings, save_settings
+
+    settings = load_settings()
+    settings["renderer"] = sys.argv[1]
+    settings["ray_tracing"] = False
+    save_settings(settings)
+    PY
+            ;;
+        store-login|login)
+            setup_environment
+            [[ -s $session/display ]] || fail 'Run ./bedrock-gdk screen before signing in.'
+            exec dbus-run-session -- "$python" "$cli" "$@"
+            ;;
+        setup|play|versions|doctor|instances)
+            setup_environment
+            exec "$python" "$cli" "$@"
+            ;;
+        help|-h|--help)
+            printf '%s\n' 'Usage ./bedrock-gdk {bootstrap|screen|engine [--wine-only]|renderer|tune [vulkan|opengl]|store-login|login|setup|play|edu-setup [installer.exe]|edu-play|versions|viewer|input|capture|record|doctor|instances}'
+            ;;
+        *) fail 'Unknown command. See ./bedrock-gdk help.' ;;
+    esac
+  bedrock-session: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+    umask 077
+
+    project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    state=$(realpath -m -- "${BEDROCK_GDK_STATE_DIR:-$project/.gdk}")
+    export BEDROCK_GDK_STATE_DIR=$state
+    cli=$project/bedrock-gdk
+
+    mkdir -p -- "$state"
+    exec 7>"$state/education-session.lock"
+    if ! flock -n 7; then
+        printf '%s\n' 'An Education session is already running in this directory.' >&2
+        exit 1
+    fi
+
+    children=()
+    cleanup() {
+        if (( ${#children[@]} > 0 )); then
+            kill "${children[@]}" 2>/dev/null || true
+            wait "${children[@]}" 2>/dev/null || true
+        fi
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    "$cli" bootstrap 7>&-
+    "$cli" engine --wine-only 7>&-
+    "$cli" edu-setup 7>&-
+
+    "$cli" screen 7>&- &
+    screen=$!
+    children+=("$screen")
+    for ((attempt=0; attempt<60; attempt++)); do
+        if [[ -s $state/session/display ]] &&
+            DISPLAY=":$(cat "$state/session/display")" XAUTHORITY="$state/session/xauth" \
+            xdpyinfo >/dev/null 2>&1; then
+            break
+        fi
+        if ! kill -0 "$screen" 2>/dev/null; then
+            wait "$screen"
+            exit 1
+        fi
+        sleep 0.1
+    done
+    if (( attempt == 60 )); then
+        printf 'The X11 display did not start. See %s/session/xvfb.log.\n' "$state" >&2
+        exit 1
+    fi
+
+    "$cli" edu-play 7>&- &
+    children+=("$!")
+    "$cli" viewer 7>&- &
+    children+=("$!")
+    wait -n "${children[@]}"
+  extract-education.py: |
+    """Extract the pinned Microsoft Education installer's MSI and cabinet."""
+
+    import mmap
+    from pathlib import Path
+    import struct
+    import sys
+
+
+    PACKAGE = "MinecraftEducation_x64_1.26.3400.0"
+    PAYLOAD = {PACKAGE + ".msi", PACKAGE + "1.cab"}
+    ARCHIVE_MARKER = b"ADVINSTSFX"
+    ENTRY = struct.Struct("<6I")
+    XOR_HEADER = bytes(reversed(range(256)))
+
+
+    def extract(installer, destination):
+        # Advanced Installer keeps the table immediately before the archive footer.
+        # The caller verifies the official installer's SHA-256 before extraction.
+        with installer.open("rb") as source, mmap.mmap(
+            source.fileno(), 0, access=mmap.ACCESS_READ
+        ) as archive:
+            marker = archive.rfind(ARCHIVE_MARKER, max(0, len(archive) - 16384))
+            if marker < 64:
+                raise ValueError("Advanced Installer archive signature not found.")
+            version, end, position = struct.unpack_from("<3I", archive, marker - 52)
+            if version != 100 or not 0 < position < end == marker - 64:
+                raise ValueError("Unexpected Advanced Installer file table.")
+
+            extracted = set()
+            while position + ENTRY.size <= end:
+                _, _, flags, size, offset, name_length = ENTRY.unpack_from(archive, position)
+                name_start = position + ENTRY.size
+                position = name_start + name_length * 2
+                if position > end or offset + size > end:
+                    raise ValueError("Advanced Installer file entry is out of bounds.")
+                name = archive[name_start:position].decode("utf-16le").rstrip("\0")
+                if name not in PAYLOAD:
+                    continue
+                if flags != 2 or size < 512 or name in extracted:
+                    raise ValueError(f"Unexpected Advanced Installer file entry for {name}.")
+                with (destination / name).open("xb") as output:
+                    # This archive format inverts the first 512 bytes of the payload.
+                    output.write(archive[offset:offset + 512].translate(XOR_HEADER))
+                    source.seek(offset + 512)
+                    remaining = size - 512
+                    while remaining:
+                        chunk = source.read(min(remaining, 8 << 20))
+                        if not chunk:
+                            raise ValueError(f"Unexpected end of file while extracting {name}.")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                extracted.add(name)
+
+            if position != end or extracted != PAYLOAD:
+                raise ValueError("The installer is missing the MSI or cabinet.")
+
+
+    if __name__ == "__main__":
+        extract(Path(sys.argv[1]), Path(sys.argv[2]))
+  start: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    "$project/install.sh"
+
+    if ! getent passwd 1000 >/dev/null; then
+        useradd --uid 1000 --no-create-home --home-dir /data/home --shell /usr/sbin/nologin bedrock
+    fi
+    install -d -o 1000 -g 1000 -m 0700 /data/home /data/state
+
+    export HOME=/data/home BEDROCK_GDK_STATE_DIR=/data/state
+    exec /usr/bin/tini -- setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+        "$project/bedrock-session"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bedrock-no-gpu
+  labels:
+    app.kubernetes.io/name: bedrock-no-gpu
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 12Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bedrock-no-gpu
+  labels:
+    app.kubernetes.io/name: bedrock-no-gpu
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 1800
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bedrock-no-gpu
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bedrock-no-gpu
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/arch: amd64
+        kubernetes.io/os: linux
+      containers:
+        - name: minecraft
+          image: debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+          command: ["/opt/bedrock/start"]
+          env:
+            - name: BEDROCK_GDK_STATE_DIR
+              value: /data/state
+            - name: BEDROCK_GDK_SIZE
+              value: "960x540"
+            - name: BEDROCK_GDK_THREADS
+              value: "3"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 3Gi
+            limits:
+              cpu: "4"
+              memory: 6Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:3000/vnc.html"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: scripts
+              mountPath: /opt/bedrock
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: scripts
+          configMap:
+            name: bedrock-no-gpu
+            defaultMode: 0555
+        - name: data
+          persistentVolumeClaim:
+            claimName: bedrock-no-gpu
