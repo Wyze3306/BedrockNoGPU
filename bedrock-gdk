@@ -12,6 +12,8 @@ app=$state/squashfs-root
 python=$app/usr/python/bin/python3.12
 cli=$app/usr/bin/bedrock-on-linux
 session=$state/session
+education=$state/education
+edu_version=1.26.3400.0
 
 fail() {
     printf '%s\n' "$*" >&2
@@ -108,6 +110,83 @@ screen() {
     fail "Xvfb ne répond pas. Voir $session/xvfb.log."
 }
 
+lock_education() {
+    mkdir -p -- "$education"
+    exec 8>"$education/session.lock"
+    flock -n 8 || fail 'Une opération Minecraft Education est déjà en cours.'
+}
+
+install_education() (
+    lock_education
+    [[ ! -f $education/game/Minecraft.Windows.exe ]] || return 0
+    local package=MinecraftEducation_x64_$edu_version
+    local sha=8b3776312ab4ad9dbdb0678e5e2fe2b95adaf10946ecaac707f4caec165ba4a6
+    local msi_tool=$mesa/usr/bin/msiextract
+    [[ -x $msi_tool ]] || fail 'Installer msitools pour extraire Minecraft Education.'
+    local stage installer=${1:-}
+    stage=$(mktemp -d -- "$education/.install.XXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    if [[ -z $installer ]]; then
+        installer=$stage/setup.exe
+        curl --fail --location --retry 2 --max-time 900 --output "$installer" \
+            "https://downloads.minecrafteduservices.com/retailbuilds/Msi/x64/$package.exe"
+    fi
+    printf '%s  %s\n' "$sha" "$installer" | sha256sum -c
+    python3 "$project/extract-education.py" "$installer" "$stage"
+    if ! LD_LIBRARY_PATH="$mesa/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$msi_tool" -C "$stage/game" "$stage/$package.msi" >"$education/install.log" 2>&1; then
+        fail "Échec de l’extraction MSI. Voir $education/install.log."
+    fi
+    [[ -f $stage/game/APPDIR:./Minecraft.Windows.exe ]] || fail 'Le client Education manque dans le MSI.'
+    mv -T -- "$stage/game/APPDIR:." "$education/game"
+)
+
+play_education() {
+    setup_environment
+    [[ -s $session/display ]] || fail 'Démarrer ./bedrock-gdk screen avant le lancement.'
+    local proton=$BOL_HOME/proton/GDK-Proton-xuser
+    local engine=$proton/files game=$education/game
+    [[ -x $engine/bin/wine64 ]] || fail 'Installer WineGDK avec ./bedrock-gdk engine.'
+    [[ -f $game/Minecraft.Windows.exe ]] || fail 'Installer la démo avec ./bedrock-gdk edu-setup.'
+    lock_education
+    export STEAM_COMPAT_DATA_PATH=$education/compatdata
+    export STEAM_COMPAT_CLIENT_INSTALL_PATH=$education/steamcompat
+    export WINEPREFIX=$STEAM_COMPAT_DATA_PATH/pfx PROTON_USE_WOW64=1
+    export WINEDEBUG=${WINEDEBUG:--all,err+all}
+    mkdir -p -- "$STEAM_COMPAT_DATA_PATH" "$STEAM_COMPAT_CLIENT_INSTALL_PATH"
+    if [[ ! -f $STEAM_COMPAT_DATA_PATH/initialized ]]; then
+        local system32=$WINEPREFIX/drive_c/windows/system32
+        mkdir -p -- "$system32"
+        # WineGDK's advapi32 needs the native RNG before wineboot starts its services.
+        cp -- "$engine/lib/wine/x86_64-windows/cryptbase.dll" "$system32/"
+        if ! env -u DISPLAY -u XAUTHORITY -u WAYLAND_DISPLAY SDL_VIDEODRIVER=dummy \
+            'WINEDLLOVERRIDES=cryptbase=n,b;winevulkan=;dxgi=;d3d11=;d3d12=;mscoree=' \
+            timeout 90s python3 "$proton/proton" run wineboot -u 8>&- >"$education/prefix.log" 2>&1; then
+            fail "Initialisation WineGDK impossible. Voir $education/prefix.log."
+        fi
+        "$engine/bin/wineserver" -k 8>&- || true
+        "$engine/bin/wineserver" -w 8>&-
+        [[ -s $WINEPREFIX/system.reg && -s $WINEPREFIX/user.reg ]] \
+            || fail "Préfixe WineGDK incomplet. Voir $education/prefix.log."
+        touch -- "$STEAM_COMPAT_DATA_PATH/initialized"
+    fi
+    local options=$WINEPREFIX/drive_c/users/$(id -un)/AppData/Roaming
+    options+=/'Minecraft Education Edition/games/com.mojang/minecraftpe/options.txt'
+    if [[ ! -f $options ]]; then
+        mkdir -p -- "$(dirname -- "$options")"
+        printf '%s\n' game_edufirstlogin:0 game_demo_edufirstlogin:1 gfx_viewdistance:80 gfx_msaa:1 \
+            gfx_fancyskies:0 gfx_edu_vsync:0 graphics_mode:0 >"$options"
+    fi
+    cp -- "$engine/lib/wine/vkd3d-proton/x86_64-windows/"{d3d12,d3d12core}.dll "$game/"
+    cp -- "$engine/lib/wine/dxvk/x86_64-windows/"{dxgi,d3d11}.dll "$game/"
+    export VKD3D_CONFIG=nodxr
+    # The CPU driver has no AMD GPU extensions. Wine's AMD probe can recurse here.
+    export WINEDLLOVERRIDES='d3d12,d3d12core,d3d11,dxgi,cryptbase=n,b;amd_ags_x64,amd_ags,openxr_loader,winemenubuilder.exe,mscoree=d'
+    cd -- "$game"
+    printf 'Minecraft Education %s. Journal dans %s\n' "$edu_version" "$education/game.log"
+    "$engine/bin/wine64" "$game/Minecraft.Windows.exe" 8>&- >"$education/game.log" 2>&1
+}
+
 case ${1:-help} in
     bootstrap) bootstrap ;;
     screen) screen ;;
@@ -124,6 +203,11 @@ case ${1:-help} in
         export PYTHONPATH=$app/usr/bin
         exec "$python" -c 'from bol.prefix import ensure_umu; from bol.winegdk import ensure_winegdk; ensure_winegdk(); ensure_umu()'
         ;;
+    edu-setup)
+        (( $# <= 2 )) || fail 'Usage ./bedrock-gdk edu-setup [installateur.exe]'
+        install_education "${2:-}"
+        ;;
+    edu-play) play_education ;;
     tune)
         case ${2:-vulkan} in
             vulkan) renderer=auto ;;
@@ -153,7 +237,7 @@ PY
         exec "$python" "$cli" "$@"
         ;;
     help|-h|--help)
-        printf '%s\n' 'Usage ./bedrock-gdk {bootstrap|screen|engine|renderer|tune [vulkan|opengl]|store-login|login|setup|play|versions|viewer|input|capture|record|doctor|instances}'
+        printf '%s\n' 'Usage ./bedrock-gdk {bootstrap|screen|engine|renderer|tune [vulkan|opengl]|store-login|login|setup|play|edu-setup [installateur.exe]|edu-play|versions|viewer|input|capture|record|doctor|instances}'
         ;;
     *) fail 'Commande inconnue. Voir ./bedrock-gdk help.' ;;
 esac

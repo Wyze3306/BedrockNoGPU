@@ -1,0 +1,26 @@
+Minecraft Education v26.34 dans la leçon officielle « Hour of AI: Field Agent »
+Installateur Windows x86-64 Microsoft 1.26.3400.0
+SHA-256 8b3776312ab4ad9dbdb0678e5e2fe2b95adaf10946ecaac707f4caec165ba4a6
+Démo démarrée sans compte le 7 décembre 2026.
+
+Hôte Debian 13, AMD EPYC 9V74, quota de 4 vCPU, aucun périphérique GPU exposé
+WineGDK wow64-archs-native30, Direct3D 12 via vkd3d-proton 3.0.1
+Mesa lavapipe 25.0.7, llvmpipe (LLVM 19.1.7, 256 bits), 3 threads de rendu
+Graphismes simples, 5 chunks, MSAA désactivé, synchronisation verticale désactivée
+
+Mesure dans la cour de la ferme après les dialogues d’introduction.
+Xvfb 960 × 540. Fenêtre du jeu redimensionnée avec xdotool entre les passages.
+Pour chaque passage, même point de départ dans la cour, rotation horizontale
+alternée avec xdotool et capture de la fenêtre x11grab à 60 Hz pendant 10 secondes.
+Comparaison des sommes de contrôle framecrc entre images successives.
+
+Fenêtre      Passage   Échantillons   Changements   Changements/s
+960 × 510    1         596            306           30,6
+640 × 360    1         599            292           29,2
+960 × 510    2         597            286           28,6
+640 × 360    2         589            358           35,8
+
+La mesure compte les changements visibles dans la capture. Le débit interne
+du moteur et la latence réseau de noVNC n’ont pas été instrumentés. Les deux
+passages à 640 × 360 montrent un débit variable. La vidéo a été enregistrée
+séparément à 30 Hz avec déplacements au clavier et rotations à la souris.
